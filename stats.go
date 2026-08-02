@@ -40,22 +40,21 @@ func processRepositories(email string) map[int]int {
 }
 
 func fillCommits(email string, path string, commits map[int]int) map[int]int {
-	// instantiate a git repo object from path
 	repo, err := git.PlainOpen(path)
 	if err != nil {
 		panic(err)
 	}
-	// get the HEAD reference
+
 	ref, err := repo.Head()
 	if err != nil {
 		panic(err)
 	}
-	// get the commits history starting from HEAD
+
 	iterator, err := repo.Log(&git.LogOptions{From: ref.Hash()})
 	if err != nil {
 		panic(err)
 	}
-	// iterate the commits
+
 	offset := calcOffset()
 	err = iterator.ForEach(func(c *object.Commit) error {
 		daysAgo := countDaysSinceDate(c.Author.When) + offset
@@ -127,8 +126,6 @@ func printCommitsStats(commits map[int]int) {
 }
 
 func sortMapIntoSlice(m map[int]int) []int {
-	// order map
-	// To store the keys in slice in sorted order
 	var keys []int
 	for k := range m {
 		keys = append(keys, k)
@@ -143,10 +140,10 @@ func buildCols(keys []int, commits map[int]int) map[int]column {
 	col := column{}
 
 	for _, k := range keys {
-		week := int(k / 7) //26,25...1
-		dayinweek := k % 7 // 0,1,2,3,4,5,6
+		week := int(k / 7)
+		dayinweek := k % 7
 
-		if dayinweek == 0 { //reset
+		if dayinweek == 0 {
 			col = column{}
 		}
 
