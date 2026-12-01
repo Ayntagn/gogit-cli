@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 func getDotFilePath() (string, error) {
@@ -16,6 +17,13 @@ func getDotFilePath() (string, error) {
 	}
 
 	return filepath.Join(home, ".gogitlocalstats"), nil
+}
+
+func configPath(path string) (string, error) {
+	if path == "" {
+		return getDotFilePath()
+	}
+	return expandHome(path)
 }
 
 func expandHome(path string) (string, error) {
@@ -119,25 +127,114 @@ func recursiveScanFolder(folder string, warnings io.Writer) ([]string, error) {
 	return repositories, nil
 }
 
-func scan(folder string) error {
-	repositories, err := recursiveScanFolder(folder, os.Stderr)
+func scan(folder, filePath string, out, warnings io.Writer) error {
+	repositories, err := recursiveScanFolder(folder, warnings)
 	if err != nil {
 		return err
 	}
-	fmt.Print("Found folders:\n\n")
+	if _, err := fmt.Fprint(out, "Found folders:\n\n"); err != nil {
+		return err
+	}
 	for _, repository := range repositories {
-		fmt.Println(repository)
+		if _, err := fmt.Fprintln(out, repository); err != nil {
+			return err
+		}
 	}
 
-	filePath, err := getDotFilePath()
-	if err != nil {
-		return err
-	}
 	if err := addNewSliceElementsToFile(filePath, repositories); err != nil {
 		return err
 	}
-	fmt.Print("\n\nSuccessfully added\n\n")
+	_, err = fmt.Fprint(out, "\n\nSuccessfully added\n\n")
+	return err
+}
+
+func listRepositories(filePath string, out io.Writer) error {
+	repos, err := parseFileLinesToSlice(filePath)
+	if err != nil {
+		return err
+	}
+	if len(repos) == 0 {
+		_, err := fmt.Fprintln(out, "No repositories tracked. Use -add <dir> to get started.")
+		return err
+	}
+	_, err = fmt.Fprintln(out, strings.Join(repos, "\n"))
+	return err
+}
+
+func removeRepository(filePath, path string, out io.Writer) error {
+	target, err := normalizePath(path)
+	if err != nil {
+		return fmt.Errorf("normalize repository path %q: %w", path, err)
+	}
+	repos, err := parseFileLinesToSlice(filePath)
+	if err != nil {
+		return err
+	}
+
+	kept := repos[:0]
+	for _, repo := range repos {
+		normalized, err := normalizePath(repo)
+		if err != nil {
+			return fmt.Errorf("normalize repository path %q: %w", repo, err)
+		}
+		if normalized != target {
+			kept = append(kept, repo)
+		}
+	}
+	if len(kept) == len(repos) {
+		_, err := fmt.Fprintf(out, "Repository not found: %s\n", target)
+		return err
+	}
+	if err := dumpStringsSliceToFile(kept, filePath); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(out, "Removed repository: %s\n", target)
+	return err
+}
+
+func pruneRepositories(filePath string, out io.Writer) error {
+	repos, err := parseFileLinesToSlice(filePath)
+	if err != nil {
+		return err
+	}
+
+	kept := repos[:0]
+	var pruned []string
+	for _, repo := range repos {
+		path, err := normalizePath(repo)
+		if err != nil {
+			return fmt.Errorf("normalize repository path %q: %w", repo, err)
+		}
+		// Match the directory and worktree-file markers used by discovery.
+		marker, err := os.Lstat(filepath.Join(path, ".git"))
+		switch {
+		case errors.Is(err, os.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+			pruned = append(pruned, repo)
+		case err != nil:
+			return fmt.Errorf("check repository %q: %w", repo, err)
+		case isGitMarker(marker.Mode()):
+			kept = append(kept, repo)
+		default:
+			pruned = append(pruned, repo)
+		}
+	}
+	if len(pruned) == 0 {
+		_, err := fmt.Fprintln(out, "No repositories to prune.")
+		return err
+	}
+	if err := dumpStringsSliceToFile(kept, filePath); err != nil {
+		return err
+	}
+	for _, repo := range pruned {
+		if _, err := fmt.Fprintf(out, "Pruned repository: %s\n", repo); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func isGitMarker(mode os.FileMode) bool {
+	return mode.IsDir() || mode.IsRegular()
 }
 
 func scanGitFolders(folder string, warnings io.Writer, repositories *[]string) error {
@@ -147,7 +244,7 @@ func scanGitFolders(folder string, warnings io.Writer, repositories *[]string) e
 	}
 
 	for _, entry := range entries {
-		if entry.Name() == ".git" && (entry.IsDir() || entry.Type().IsRegular()) {
+		if entry.Name() == ".git" && isGitMarker(entry.Type()) {
 			*repositories = append(*repositories, folder)
 			break
 		}

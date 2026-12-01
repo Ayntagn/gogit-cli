@@ -212,3 +212,98 @@ func writeScanTestFile(t *testing.T, path, content string) {
 		t.Fatal(err)
 	}
 }
+
+func TestConfigPathUsesDefaultAndExpandsHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	for _, tt := range []struct{ input, want string }{
+		{"", filepath.Join(home, ".gogitlocalstats")},
+		{"~/repos", filepath.Join(home, "repos")},
+		{"relative-repos", "relative-repos"},
+	} {
+		got, err := configPath(tt.input)
+		if err != nil || got != tt.want {
+			t.Errorf("configPath(%q) = %q, %v, want %q, nil", tt.input, got, err, tt.want)
+		}
+	}
+}
+
+func TestRemoveRepositoryMatchesLegacyAliases(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
+	config := filepath.Join(root, "stats")
+	remove := filepath.Join(root, "remove")
+	writeScanTestFile(t, config, "remove\nkeep\n"+remove+"\n~/remove\n")
+
+	var out bytes.Buffer
+	if err := removeRepository(config, "~/remove", &out); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := parseFileLinesToSlice(config); err != nil || !slices.Equal(got, []string{"keep"}) {
+		t.Fatalf("repositories after removal = %q, %v, want [keep], nil", got, err)
+	}
+	if !strings.Contains(out.String(), remove) {
+		t.Errorf("removal output lacks repository path: %q", &out)
+	}
+}
+
+func TestPruneRepositoriesKeepsDirectoryAndFileMarkers(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	config := filepath.Join(root, "stats")
+	makeScanTestDir(t, filepath.Join(root, "repo", ".git"))
+	makeScanTestDir(t, filepath.Join(root, "worktree"))
+	writeScanTestFile(t, filepath.Join(root, "worktree", ".git"), "gitdir: ../repo/.git/worktrees/worktree\n")
+	makeScanTestDir(t, filepath.Join(root, "untracked"))
+	writeScanTestFile(t, filepath.Join(root, "file"), "regular file")
+	writeScanTestFile(t, config, "missing\nrepo\nuntracked\nfile\nworktree\n")
+
+	var out bytes.Buffer
+	if err := pruneRepositories(config, &out); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := parseFileLinesToSlice(config); err != nil || !slices.Equal(got, []string{"repo", "worktree"}) {
+		t.Fatalf("repositories after prune = %q, %v, want [repo worktree], nil", got, err)
+	}
+	report := out.String()
+	missing, untracked, file := strings.Index(report, "missing"), strings.Index(report, "untracked"), strings.Index(report, "file")
+	if !(missing >= 0 && missing < untracked && untracked < file) {
+		t.Errorf("prune output does not report removed paths in input order: %q", report)
+	}
+}
+
+func TestPruneRepositoriesPreservesListOnPermissionError(t *testing.T) {
+	root := t.TempDir()
+	config := filepath.Join(root, "stats")
+	blocked := filepath.Join(root, "blocked")
+	makeScanTestDir(t, filepath.Join(blocked, ".git"))
+	if err := os.Chmod(blocked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(blocked, 0o755); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := os.Lstat(filepath.Join(blocked, ".git")); err == nil {
+		t.Skip("the current user can access entries in directories with mode 0000")
+	} else if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("checking inaccessible fixture: %v", err)
+	}
+
+	missing := filepath.Join(root, "missing")
+	writeScanTestFile(t, config, missing+"\n"+blocked+"\n")
+	var out bytes.Buffer
+	if err := pruneRepositories(config, &out); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("prune error = %v, want os.ErrPermission", err)
+	}
+	if got, err := parseFileLinesToSlice(config); err != nil || !slices.Equal(got, []string{missing, blocked}) {
+		t.Fatalf("repositories after failed prune = %q, %v, want original entries", got, err)
+	}
+	if out.Len() != 0 {
+		t.Errorf("failed prune emitted output: %q", &out)
+	}
+}
