@@ -17,14 +17,24 @@ const (
 
 type column []int
 
-func stats(email string) {
-	commits := processRepositories(email)
+func stats(email string) error {
+	commits, err := processRepositories(email)
+	if err != nil {
+		return err
+	}
 	printCommitsStats(commits)
+	return nil
 }
 
-func processRepositories(email string) map[int]int {
-	filePath := getDotFilePath()
-	repos := parseFileLinesToSlice(filePath)
+func processRepositories(email string) (map[int]int, error) {
+	filePath, err := getDotFilePath()
+	if err != nil {
+		return nil, err
+	}
+	repos, err := parseFileLinesToSlice(filePath)
+	if err != nil {
+		return nil, err
+	}
 	daysInMap := daysInLastSixMonths
 
 	commits := make(map[int]int, daysInMap)
@@ -36,7 +46,7 @@ func processRepositories(email string) map[int]int {
 		commits = fillCommits(email, path, commits)
 	}
 
-	return commits
+	return commits, nil
 }
 
 func fillCommits(email string, path string, commits map[int]int) map[int]int {

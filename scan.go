@@ -1,131 +1,171 @@
 package main
 
 import (
-	"bufio"
+	"errors"
 	"fmt"
 	"io"
-	"io/ioutil"
-	"log"
 	"os"
-	"os/user"
+	"path/filepath"
 	"strings"
 )
 
-func getDotFilePath() string {
-	usr, err := user.Current()
+func getDotFilePath() (string, error) {
+	home, err := os.UserHomeDir()
 	if err != nil {
-		log.Fatal(err)
+		return "", err
 	}
 
-	dotFile := usr.HomeDir + "/.gogitlocalstats"
-
-	return dotFile
+	return filepath.Join(home, ".gogitlocalstats"), nil
 }
 
-func openFile(filePath string) *os.File {
-	f, err := os.OpenFile(filePath, os.O_APPEND|os.O_WRONLY, 0755)
-	if err != nil {
-		if os.IsNotExist(err) {
-			_, err := os.Create(filePath)
-			if err != nil {
-				panic(err)
-			}
-		} else {
-			panic(err)
-		}
+func expandHome(path string) (string, error) {
+	if path != "~" && !strings.HasPrefix(path, "~/") && !strings.HasPrefix(path, "~"+string(filepath.Separator)) {
+		return path, nil
 	}
 
-	return f
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	if path == "~" {
+		return home, nil
+	}
+
+	return filepath.Join(home, path[2:]), nil
 }
 
-func parseFileLinesToSlice(filePath string) []string {
-	f := openFile(filePath)
-	defer f.Close()
+func normalizePath(path string) (string, error) {
+	expanded, err := expandHome(path)
+	if err != nil {
+		return "", err
+	}
+
+	// Abs also cleans the path.
+	return filepath.Abs(expanded)
+}
+
+func parseFileLinesToSlice(filePath string) ([]string, error) {
+	content, err := os.ReadFile(filePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
 
 	var lines []string
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		lines = append(lines, scanner.Text())
-	}
-	if err := scanner.Err(); err != nil {
-		if err != io.EOF {
-			panic(err)
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(string(content), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || seen[line] {
+			continue
 		}
+		seen[line] = true
+		lines = append(lines, line)
 	}
 
-	return lines
+	return lines, nil
 }
 
-func sliceContains(slice []string, value string) bool {
-	for _, v := range slice {
-		if v == value {
-			return true
-		}
-	}
-	return false
-}
-
-func joinSlices(new []string, existing []string) []string {
-	for _, i := range new {
-		if !sliceContains(existing, i) {
-			existing = append(existing, i)
-		}
-	}
-	return existing
-}
-
-func dumpStringsSliceToFile(repos []string, filePath string) {
+func dumpStringsSliceToFile(repos []string, filePath string) error {
 	content := strings.Join(repos, "\n")
-	ioutil.WriteFile(filePath, []byte(content), 0755)
-}
-
-func addNewSliceElementsToFile(filePath string, newRepos []string) {
-	existingRepos := parseFileLinesToSlice(filePath)
-	repos := joinSlices(newRepos, existingRepos)
-	dumpStringsSliceToFile(repos, filePath)
-}
-
-func recursiveScanFolder(folder string) []string {
-	return scanGitFolders(make([]string, 0), folder)
-}
-
-func scan(folder string) {
-	fmt.Printf("Found folders:\n\n")
-	repositories := recursiveScanFolder(folder)
-	filePath := getDotFilePath()
-	addNewSliceElementsToFile(filePath, repositories)
-	fmt.Printf("\n\nSuccessfully added\n\n")
-}
-
-func scanGitFolders(folders []string, folder string) []string {
-	folder = strings.TrimSuffix(folder, "/")
-	f, err := os.Open(folder)
-	if err != nil {
-		log.Fatal(err)
+	if len(repos) > 0 {
+		content += "\n"
 	}
-	files, err := f.Readdir(-1)
-	f.Close()
+	return os.WriteFile(filePath, []byte(content), 0o600)
+}
+
+func addNewSliceElementsToFile(filePath string, newRepos []string) error {
+	existingRepos, err := parseFileLinesToSlice(filePath)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 
-	var path string
+	var repos []string
+	seen := make(map[string]bool)
+	for _, path := range append(existingRepos, newRepos...) {
+		normalized, err := normalizePath(path)
+		if err != nil {
+			return fmt.Errorf("normalize repository path %q: %w", path, err)
+		}
+		if seen[normalized] {
+			continue
+		}
+		seen[normalized] = true
+		repos = append(repos, normalized)
+	}
 
-	for _, file := range files {
-		if file.IsDir() {
-			path = folder + "/" + file.Name()
-			if file.Name() == ".git" {
-				path = strings.TrimSuffix(path, "/.git")
-				fmt.Println(path)
-				folders = append(folders, path)
-				continue
-			}
-			if file.Name() == "vendor" || file.Name() == "node_modules" {
-				continue
-			}
-			folders = scanGitFolders(folders, path)
+	return dumpStringsSliceToFile(repos, filePath)
+}
+
+func recursiveScanFolder(folder string, warnings io.Writer) ([]string, error) {
+	root, err := normalizePath(folder)
+	if err != nil {
+		return nil, fmt.Errorf("normalize scan root %q: %w", folder, err)
+	}
+
+	info, err := os.Stat(root)
+	if err != nil {
+		return nil, fmt.Errorf("scan root %q: %w", root, err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("scan root %q is not a directory", root)
+	}
+
+	var repositories []string
+	if err := scanGitFolders(root, warnings, &repositories); err != nil {
+		return nil, fmt.Errorf("scan root %q: %w", root, err)
+	}
+	return repositories, nil
+}
+
+func scan(folder string) error {
+	repositories, err := recursiveScanFolder(folder, os.Stderr)
+	if err != nil {
+		return err
+	}
+	fmt.Print("Found folders:\n\n")
+	for _, repository := range repositories {
+		fmt.Println(repository)
+	}
+
+	filePath, err := getDotFilePath()
+	if err != nil {
+		return err
+	}
+	if err := addNewSliceElementsToFile(filePath, repositories); err != nil {
+		return err
+	}
+	fmt.Print("\n\nSuccessfully added\n\n")
+	return nil
+}
+
+func scanGitFolders(folder string, warnings io.Writer, repositories *[]string) error {
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		return err
+	}
+
+	for _, entry := range entries {
+		if entry.Name() == ".git" && (entry.IsDir() || entry.Type().IsRegular()) {
+			*repositories = append(*repositories, folder)
+			break
 		}
 	}
 
-	return folders
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		switch entry.Name() {
+		case ".git", "vendor", "node_modules":
+			continue
+		}
+
+		path := filepath.Join(folder, entry.Name())
+		if err := scanGitFolders(path, warnings, repositories); err != nil {
+			fmt.Fprintf(warnings, "warning: %v\n", err)
+		}
+	}
+	return nil
 }
