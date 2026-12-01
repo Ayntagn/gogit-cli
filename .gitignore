@@ -1,1 +1,7 @@
 git-cli
+gogit-cli
+go-cli
+.gogitlocalstats
+*.test
+*.out
+.DS_Store
