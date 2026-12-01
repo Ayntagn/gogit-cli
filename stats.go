@@ -1,258 +1,194 @@
 package main
 
 import (
+	"errors"
 	"fmt"
-	"sort"
+	"io"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 )
 
 const (
-	daysInLastSixMonths  = 183
-	outOfRange           = 99999
 	weeksInLastSixMonths = 26
+	daysInWeek           = 7
+	blankCell            = "    "
+	dayGutter            = "     "
 )
 
-type column []int
+// Columns run oldest to newest, with Sunday at row 0 of each week.
+type calendarGrid [weeksInLastSixMonths + 1][daysInWeek]int
 
 func stats(email string) error {
-	commits, err := processRepositories(email)
+	filePath, err := getDotFilePath()
 	if err != nil {
 		return err
 	}
-	printCommitsStats(commits)
-	return nil
+	return renderStats(filePath, email, time.Now(), os.Stdout, os.Stderr)
 }
 
-func processRepositories(email string) (map[int]int, error) {
-	filePath, err := getDotFilePath()
-	if err != nil {
-		return nil, err
-	}
+func renderStats(filePath, email string, now time.Time, out, warnings io.Writer) error {
 	repos, err := parseFileLinesToSlice(filePath)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	daysInMap := daysInLastSixMonths
-
-	commits := make(map[int]int, daysInMap)
-	for i := daysInMap; i > 0; i-- {
-		commits[i] = 0
-	}
-
-	for _, path := range repos {
-		commits = fillCommits(email, path, commits)
-	}
-
-	return commits, nil
+	commits := processRepositories(email, repos, now, warnings)
+	return printCommitsStats(out, now, commits)
 }
 
-func fillCommits(email string, path string, commits map[int]int) map[int]int {
-	repo, err := git.PlainOpen(path)
-	if err != nil {
-		panic(err)
-	}
+func processRepositories(email string, repos []string, now time.Time, warnings io.Writer) calendarGrid {
+	// go-git filters on committer time. Leave a buffer before the first local
+	// date and apply the exact author-date window when populating the cells.
+	year, month, day := calendarStart(now).AddDate(0, 0, -2).Date()
+	cutoff := time.Date(year, month, day, 0, 0, 0, 0, now.Location())
+	email = strings.TrimSpace(email)
 
-	ref, err := repo.Head()
-	if err != nil {
-		panic(err)
-	}
-
-	iterator, err := repo.Log(&git.LogOptions{From: ref.Hash()})
-	if err != nil {
-		panic(err)
-	}
-
-	offset := calcOffset()
-	err = iterator.ForEach(func(c *object.Commit) error {
-		daysAgo := countDaysSinceDate(c.Author.When) + offset
-
-		if c.Author.Email != email {
-			return nil
+	var commits calendarGrid
+	for _, path := range repos {
+		if err := fillCommits(email, path, now, cutoff, &commits); err != nil {
+			fmt.Fprintf(warnings, "warning: repository %q: %v\n", path, err)
 		}
-
-		if daysAgo != outOfRange {
-			commits[daysAgo]++
-		}
-
-		return nil
-	})
-	if err != nil {
-		panic(err)
 	}
-
 	return commits
 }
 
-func getBeginningOfDay(t time.Time) time.Time {
+func fillCommits(email, path string, now, cutoff time.Time, commits *calendarGrid) error {
+	repo, err := git.PlainOpen(path)
+	if err != nil {
+		return fmt.Errorf("open: %w", err)
+	}
+
+	ref, err := repo.Head()
+	if errors.Is(err, plumbing.ErrReferenceNotFound) {
+		return fmt.Errorf("resolve HEAD (repository is empty or HEAD is missing): %w", err)
+	}
+	if err != nil {
+		return fmt.Errorf("resolve HEAD: %w", err)
+	}
+
+	iterator, err := repo.Log(&git.LogOptions{From: ref.Hash(), Since: &cutoff})
+	if err != nil {
+		return fmt.Errorf("open history: %w", err)
+	}
+	defer iterator.Close()
+
+	todayIndex := weeksInLastSixMonths*daysInWeek + int(now.Weekday())
+	err = iterator.ForEach(func(c *object.Commit) error {
+		if !strings.EqualFold(strings.TrimSpace(c.Author.Email), email) {
+			return nil
+		}
+
+		daysAgo := countDaysSinceDate(now, c.Author.When)
+		if daysAgo < 0 || daysAgo > todayIndex {
+			return nil
+		}
+
+		index := todayIndex - daysAgo
+		commits[index/daysInWeek][index%daysInWeek]++
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("read history: %w", err)
+	}
+	return nil
+}
+
+// calendarDate represents the local date at UTC midnight so that each
+// successive date is one UTC day apart, even across time zone transitions.
+func calendarDate(t time.Time) time.Time {
 	year, month, day := t.Date()
-	startOfDay := time.Date(year, month, day, 0, 0, 0, 0, t.Location())
-	return startOfDay
+	return time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
 }
 
-func countDaysSinceDate(date time.Time) int {
-	days := 0
-	now := getBeginningOfDay(time.Now())
-	for date.Before(now) {
-		date = date.Add(time.Hour * 24)
-		days++
-		if days > daysInLastSixMonths {
-			return outOfRange
-		}
-	}
-	return days
+func countDaysSinceDate(now, date time.Time) int {
+	const secondsPerDay = 24 * 60 * 60
+	today := calendarDate(now).Unix() / secondsPerDay
+	otherDay := calendarDate(date.In(now.Location())).Unix() / secondsPerDay
+	return int(today - otherDay)
 }
 
-func calcOffset() int {
-	var offset int
-	weekday := time.Now().Weekday()
-
-	switch weekday {
-	case time.Sunday:
-		offset = 7
-	case time.Monday:
-		offset = 6
-	case time.Tuesday:
-		offset = 5
-	case time.Wednesday:
-		offset = 4
-	case time.Thursday:
-		offset = 3
-	case time.Friday:
-		offset = 2
-	case time.Saturday:
-		offset = 1
-	}
-
-	return offset
+func calendarStart(now time.Time) time.Time {
+	return calendarDate(now).AddDate(0, 0, -weeksInLastSixMonths*daysInWeek-int(now.Weekday()))
 }
 
-func printCommitsStats(commits map[int]int) {
-	keys := sortMapIntoSlice(commits)
-	cols := buildCols(keys, commits)
-	printCells(cols)
-}
+func printCommitsStats(out io.Writer, now time.Time, commits calendarGrid) error {
+	var graph strings.Builder
+	printMonths(&graph, now)
+	today := int(now.Weekday())
 
-func sortMapIntoSlice(m map[int]int) []int {
-	var keys []int
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Ints(keys)
-
-	return keys
-}
-
-func buildCols(keys []int, commits map[int]int) map[int]column {
-	cols := make(map[int]column)
-	col := column{}
-
-	for _, k := range keys {
-		week := int(k / 7)
-		dayinweek := k % 7
-
-		if dayinweek == 0 {
-			col = column{}
-		}
-
-		col = append(col, commits[k])
-
-		if dayinweek == 6 {
-			cols[week] = col
-		}
-	}
-
-	return cols
-}
-
-func printCells(cols map[int]column) {
-	printMonths()
-	for j := 6; j >= 0; j-- {
-		for i := weeksInLastSixMonths + 1; i >= 0; i-- {
-			if i == weeksInLastSixMonths+1 {
-				printDayCol(j)
+	for day := 0; day < daysInWeek; day++ {
+		printDayCol(&graph, day)
+		for week, column := range commits {
+			currentWeek := week == weeksInLastSixMonths
+			if currentWeek && day > today {
+				graph.WriteString(blankCell)
+				continue
 			}
-			if col, ok := cols[i]; ok {
-				//special case today
-				if i == 0 && j == calcOffset()-1 {
-					printCell(col[j], true)
-					continue
-				} else {
-					if len(col) > j {
-						printCell(col[j], false)
-						continue
-					}
-				}
-			}
-			printCell(0, false)
+			printCell(&graph, column[day], currentWeek && day == today)
 		}
-		fmt.Printf("\n")
+		graph.WriteByte('\n')
 	}
+
+	_, err := io.WriteString(out, graph.String())
+	return err
 }
 
-func printMonths() {
-	week := getBeginningOfDay(time.Now()).Add(-(daysInLastSixMonths * time.Hour * 24))
-	month := week.Month()
-	fmt.Printf("         ")
-	for {
-		if week.Month() != month {
-			fmt.Printf("%s ", week.Month().String()[:3])
-			month = week.Month()
+func printMonths(out io.Writer, now time.Time) {
+	today := calendarDate(now)
+	sunday := calendarStart(now)
+	fmt.Fprint(out, dayGutter)
+	for week := 0; week <= weeksInLastSixMonths; week++ {
+		lastDay := sunday.AddDate(0, 0, daysInWeek-1)
+		if lastDay.After(today) {
+			lastDay = today
+		}
+		if sunday.Day() == 1 || sunday.Month() != lastDay.Month() {
+			fmt.Fprintf(out, "%s ", lastDay.Month().String()[:3])
 		} else {
-			fmt.Printf("    ")
+			fmt.Fprint(out, blankCell)
 		}
-
-		week = week.Add(7 * time.Hour * 24)
-		if week.After(time.Now()) {
-			break
-		}
+		sunday = sunday.AddDate(0, 0, daysInWeek)
 	}
-	fmt.Printf("\n")
+	fmt.Fprintln(out)
 }
 
-func printDayCol(day int) {
-	out := "     "
-	switch day {
-	case 1:
-		out = " Mon "
-	case 3:
-		out = " Wed "
-	case 5:
-		out = " Fri "
+func printDayCol(out io.Writer, day int) {
+	label := dayGutter
+	switch time.Weekday(day) {
+	case time.Monday:
+		label = " Mon "
+	case time.Wednesday:
+		label = " Wed "
+	case time.Friday:
+		label = " Fri "
 	}
-
-	fmt.Print(out)
+	fmt.Fprint(out, label)
 }
 
-func printCell(val int, today bool) {
+func printCell(out io.Writer, val int, today bool) {
 	escape := "\033[0;37;30m"
 	switch {
-	case val > 0 && val < 5:
-		escape = "\033[1;30;47m"
-	case val >= 5 && val < 10:
-		escape = "\033[1;30;43m"
+	case today:
+		escape = "\033[1;37;45m"
 	case val >= 10:
 		escape = "\033[1;30;42m"
+	case val >= 5:
+		escape = "\033[1;30;43m"
+	case val > 0:
+		escape = "\033[1;30;47m"
 	}
 
-	if today {
-		escape = "\033[1;37;45m"
-	}
-
-	if val == 0 {
-		fmt.Print(escape + "  - " + "\033[0m")
-		return
-	}
-
-	prefix := "  "
+	const reset = "\033[0m"
 	switch {
-	case val >= 10:
-		prefix = " "
-	case val >= 100:
-		prefix = ""
+	case val >= 1000:
+		fmt.Fprint(out, escape, "999+", reset)
+	case val == 0:
+		fmt.Fprint(out, escape, "  - ", reset)
+	default:
+		fmt.Fprintf(out, "%s%3d %s", escape, val, reset)
 	}
-
-	fmt.Printf("%s%s%d %s", escape, prefix, val, "\033[0m")
 }
